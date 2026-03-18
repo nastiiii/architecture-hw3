@@ -1,0 +1,121 @@
+services:
+  booking-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: booking_db
+      POSTGRES_USER: booking_user
+      POSTGRES_PASSWORD: booking_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking_user -d booking_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - booking_db_data:/var/lib/postgresql/data
+
+  flight-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: flight_db
+      POSTGRES_USER: flight_user
+      POSTGRES_PASSWORD: flight_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flight_user -d flight_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - flight_db_data:/var/lib/postgresql/data
+
+  redis-master:
+    image: redis:7.4-alpine
+    hostname: redis-master
+    command: ["redis-server", "--appendonly", "yes", "--port", "6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis-replica:
+    image: redis:7.4-alpine
+    hostname: redis-replica
+    command: ["redis-server", "--replicaof", "redis-master", "6379", "--port", "6379"]
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis-sentinel:
+    image: redis:7.4-alpine
+    hostname: redis-sentinel
+    depends_on:
+      redis-master:
+        condition: service_healthy
+      redis-replica:
+        condition: service_healthy
+    volumes:
+      - ./infra/redis/sentinel.conf:/etc/redis/sentinel.conf
+    command: ["redis-sentinel", "/etc/redis/sentinel.conf"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  flight-service:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+    environment:
+      SERVICE_MODE: flight
+      FLIGHT_DATABASE_URL: postgresql+psycopg://flight_user:flight_password@flight-db:5432/flight_db
+      FLIGHT_GRPC_BIND: 0.0.0.0:50051
+      FLIGHT_AUTH_API_KEY: super-secret-flight-key
+      REDIS_SENTINELS: redis-sentinel:26379
+      REDIS_MASTER_NAME: flightmaster
+      REDIS_DB: 0
+      FLIGHT_CACHE_TTL_SECONDS: 300
+      FLIGHT_SEARCH_CACHE_TTL_SECONDS: 300
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      flight-db:
+        condition: service_healthy
+      redis-sentinel:
+        condition: service_healthy
+    ports:
+      - "50051:50051"
+
+  booking-service:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile
+    environment:
+      SERVICE_MODE: booking
+      BOOKING_DATABASE_URL: postgresql+psycopg://booking_user:booking_password@booking-db:5432/booking_db
+      BOOKING_HTTP_BIND: 0.0.0.0
+      BOOKING_HTTP_PORT: 8000
+      FLIGHT_GRPC_TARGET: flight-service:50051
+      FLIGHT_GRPC_API_KEY: super-secret-flight-key
+      FLIGHT_GRPC_TIMEOUT_SECONDS: 2.0
+      FLIGHT_RETRY_MAX_ATTEMPTS: 3
+      FLIGHT_RETRY_BACKOFF_MS: 100
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD: 5
+      CIRCUIT_BREAKER_WINDOW_SIZE: 5
+      CIRCUIT_BREAKER_OPEN_TIMEOUT_SECONDS: 15
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      booking-db:
+        condition: service_healthy
+      flight-service:
+        condition: service_started
+    ports:
+      - "8000:8000"
+
+volumes:
+  booking_db_data:
+  flight_db_data:
